@@ -1,0 +1,1344 @@
+/// `kdl`: a KDL v2 document parser and serializer in pure Blood.
+///
+/// Port of the TypeScript library `@bgotink/kdl` 0.4.1 (parser, document model, formatter).
+/// Not ported: KDL v1 compatibility mode, the query language, JSON embedding helpers and
+/// full whitespace/comment preservation on the document model.
+namespace kdl
+
+/// Failure category reported in [[Error]].
+@derive(Copy, Eq)
+pub enum ErrorKind {
+    Syntax
+    UnexpectedEof
+    InvalidString
+    InvalidEscape
+    InvalidNumber
+    InvalidIdentifier
+    InvalidCharacter
+    UnterminatedComment
+    InvalidChildren
+    DepthLimit
+}
+
+/// Diagnostic returned when parsing fails. `line`, `col` are 1-based, `offset` is a 0-based
+/// byte offset into the input.
+pub struct Error {
+    pub kind: ErrorKind
+    pub message: str
+    pub line: u64
+    pub col: u64
+    pub offset: u64
+}
+
+/// The payload of a KDL value.
+pub enum ValueKind {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    String(str)
+}
+
+/// A KDL value with an optional type annotation.
+pub struct Value {
+    pub tag: Option<str>
+    pub kind: ValueKind
+}
+
+/// A node entry: either an argument (`name` empty) or a property (`name` holds the key).
+pub struct Entry {
+    pub name: str
+    pub tag: Option<str>
+    pub value: Value
+}
+
+/// One KDL node with its arguments, properties and optional children.
+pub struct Node {
+    pub tag: Option<str>
+    pub name: str
+    pub args: Vec<Value>
+    pub props: Vec<Entry>
+    pub children: Option<Vec<Node>>
+}
+
+/// A parsed KDL document: an ordered list of top-level nodes.
+pub struct Document {
+    pub nodes: Vec<Node>
+}
+
+impl std.Show for ErrorKind {
+    fn show(k: Self, mut s: str) {
+        match k {
+            ErrorKind.Syntax => s.push("syntax"),
+            ErrorKind.UnexpectedEof => s.push("unexpected eof"),
+            ErrorKind.InvalidString => s.push("invalid string"),
+            ErrorKind.InvalidEscape => s.push("invalid escape"),
+            ErrorKind.InvalidNumber => s.push("invalid number"),
+            ErrorKind.InvalidIdentifier => s.push("invalid identifier"),
+            ErrorKind.InvalidCharacter => s.push("invalid character"),
+            ErrorKind.UnterminatedComment => s.push("unterminated comment"),
+            ErrorKind.InvalidChildren => s.push("invalid children"),
+            ErrorKind.DepthLimit => s.push("depth limit"),
+        }
+    }
+}
+
+impl std.Show for Error {
+    fn show(e: Self, mut s: str) {
+        s.push(std.text.show(e.kind))
+        s.push(" at ")
+        std.text.push_u64(mut s, e.line)
+        s.push(":")
+        std.text.push_u64(mut s, e.col)
+        s.push(": ")
+        s.push(e.message)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Character classes
+// ---------------------------------------------------------------------------
+
+priv fn is_inline_ws(cp: u32) -> bool {
+    cp == 0x09u32 || cp == 0x20u32 || cp == 0xA0u32 || cp == 0x1680u32
+        || (cp >= 0x2000u32 && cp <= 0x200Au32)
+        || cp == 0x202Fu32 || cp == 0x205Fu32 || cp == 0x3000u32
+}
+
+priv fn is_newline(cp: u32) -> bool {
+    cp == 0x0Du32 || cp == 0x0Au32 || cp == 0x85u32 || cp == 0x0Bu32
+        || cp == 0x0Cu32 || cp == 0x2028u32 || cp == 0x2029u32
+}
+
+priv fn is_invalid_char(cp: u32) -> bool {
+    (cp < 0x08u32)
+        || (cp >= 0x0Eu32 && cp <= 0x19u32)
+        || cp == 0x7Fu32
+        || (cp >= 0xD800u32 && cp <= 0xDFFFu32)
+        || cp > 0x10FFFFu32
+        || cp == 0x200Eu32 || cp == 0x200Fu32
+        || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+        || (cp >= 0x2066u32 && cp <= 0x2069u32)
+        || cp == 0xFEFFu32
+}
+
+priv fn is_ident_char(cp: u32) -> bool {
+    !is_inline_ws(cp) && !is_newline(cp)
+        && cp != 0x3Du32 && cp != 0x5Cu32 && cp != 0x2Fu32
+        && cp != 0x28u32 && cp != 0x29u32
+        && cp != 0x7Bu32 && cp != 0x7Du32
+        && cp != 0x3Bu32 && cp != 0x5Bu32 && cp != 0x5Du32
+        && cp != 0x22u32 && cp != 0x23u32
+}
+
+priv fn is_delimiter(cp: u32) -> bool {
+    is_inline_ws(cp) || is_newline(cp)
+        || cp == 0x3Du32 || cp == 0x2Fu32
+        || cp == 0x28u32 || cp == 0x29u32
+        || cp == 0x7Bu32 || cp == 0x7Du32
+        || cp == 0x3Bu32 || cp == 0x22u32
+}
+
+// ---------------------------------------------------------------------------
+// UTF-8 helpers
+// ---------------------------------------------------------------------------
+
+/// Decodes the scalar at byte offset `i`. Invalid sequences return `(0xFFFD, 1)`.
+priv fn decode_at(s: str, i: u64) -> (u32, u64) {
+    let n: u64 = s.len()
+    if i >= n { return (0xFFFDu32, 1u64) }
+    let b0: u8 = s.byte(i)
+    if b0 < 0x80u8 { return (b0.to_u32(), 1u64) }
+    if b0 < 0xC2u8 { return (0xFFFDu32, 1u64) }
+    if b0 < 0xE0u8 {
+        if i + 1u64 >= n { return (0xFFFDu32, 1u64) }
+        let b1: u8 = s.byte(i + 1u64)
+        if (b1 & 0xC0u8) != 0x80u8 { return (0xFFFDu32, 1u64) }
+        let cp: u32 = ((b0 & 0x1Fu8).to_u32() << 6u32) | (b1 & 0x3Fu8).to_u32()
+        return (cp, 2u64)
+    }
+    if b0 < 0xF0u8 {
+        if i + 2u64 >= n { return (0xFFFDu32, 1u64) }
+        let b1: u8 = s.byte(i + 1u64)
+        let b2: u8 = s.byte(i + 2u64)
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 { return (0xFFFDu32, 1u64) }
+        let cp: u32 = ((b0 & 0x0Fu8).to_u32() << 12u32)
+            | ((b1 & 0x3Fu8).to_u32() << 6u32) | (b2 & 0x3Fu8).to_u32()
+        if cp < 0x800u32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) { return (0xFFFDu32, 1u64) }
+        return (cp, 3u64)
+    }
+    if b0 < 0xF5u8 {
+        if i + 3u64 >= n { return (0xFFFDu32, 1u64) }
+        let b1: u8 = s.byte(i + 1u64)
+        let b2: u8 = s.byte(i + 2u64)
+        let b3: u8 = s.byte(i + 3u64)
+        if (b1 & 0xC0u8) != 0x80u8 || (b2 & 0xC0u8) != 0x80u8 || (b3 & 0xC0u8) != 0x80u8 {
+            return (0xFFFDu32, 1u64)
+        }
+        let cp: u32 = ((b0 & 0x07u8).to_u32() << 18u32)
+            | ((b1 & 0x3Fu8).to_u32() << 12u32) | ((b2 & 0x3Fu8).to_u32() << 6u32)
+            | (b3 & 0x3Fu8).to_u32()
+        if cp < 0x10000u32 || cp > 0x10FFFFu32 { return (0xFFFDu32, 1u64) }
+        return (cp, 4u64)
+    }
+    (0xFFFDu32, 1u64)
+}
+
+priv fn push_cp(mut out: str, cp: u32) {
+    if cp < 0x80u32 {
+        let b: u8 = cp.to_u8()
+        std.text.push_utf8(mut out, [b]) ?? ()
+    } else if cp < 0x800u32 {
+        let b0: u8 = (0xC0u32 | (cp >> 6u32)).to_u8()
+        let b1: u8 = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        std.text.push_utf8(mut out, [b0, b1]) ?? ()
+    } else if cp < 0x10000u32 {
+        let b0: u8 = (0xE0u32 | (cp >> 12u32)).to_u8()
+        let b1: u8 = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        let b2: u8 = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        std.text.push_utf8(mut out, [b0, b1, b2]) ?? ()
+    } else {
+        let b0: u8 = (0xF0u32 | (cp >> 18u32)).to_u8()
+        let b1: u8 = (0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8()
+        let b2: u8 = (0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8()
+        let b3: u8 = (0x80u32 | (cp & 0x3Fu32)).to_u8()
+        std.text.push_utf8(mut out, [b0, b1, b2, b3]) ?? ()
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parser state
+// ---------------------------------------------------------------------------
+
+struct Parser {
+    src: str
+    pos: u64
+    line: u64
+    col: u64
+}
+
+priv fn parser_new(src: str) -> Parser {
+    Parser { src: src.clone(), pos: 0u64, line: 1u64, col: 1u64 }
+}
+
+priv fn at_end(p: Parser) -> bool {
+    p.pos >= p.src.len()
+}
+
+priv fn peek(p: Parser) -> u8 {
+    if p.pos < p.src.len() { p.src.byte(p.pos) } else { 0u8 }
+}
+
+priv fn peek_at(p: Parser, off: u64) -> u8 {
+    let i: u64 = p.pos + off
+    if i < p.src.len() { p.src.byte(i) } else { 0u8 }
+}
+
+priv fn fail_at(p: Parser, kind: ErrorKind, msg: str) -> Error {
+    Error { kind, message: msg.clone(), line: p.line, col: p.col, offset: p.pos }
+}
+
+priv fn bump(mut p: Parser) -> u32 {
+    let (cp, n) = decode_at(p.src, p.pos)
+    p.pos += n
+    if is_newline(cp) {
+        p.line += 1u64
+        p.col = 1u64
+    } else {
+        p.col += 1u64
+    }
+    cp
+}
+
+/// Consumes a newline sequence (CRLF counts once). Returns true when one was consumed.
+priv fn eat_newline(mut p: Parser) -> bool {
+    if at_end(p) { return false }
+    let b: u8 = p.src.byte(p.pos)
+    if b == 0x0Au8 {
+        p.pos += 1u64
+        p.line += 1u64
+        p.col = 1u64
+        return true
+    }
+    if b == 0x0Du8 {
+        p.pos += 1u64
+        if !at_end(p) && p.src.byte(p.pos) == 0x0Au8 { p.pos += 1u64 }
+        p.line += 1u64
+        p.col = 1u64
+        return true
+    }
+    if b < 0x80u8 {
+        return false
+    }
+    let (cp, n) = decode_at(p.src, p.pos)
+    if cp == 0x85u32 || cp == 0x0Bu32 || cp == 0x0Cu32 || cp == 0x2028u32 || cp == 0x2029u32 {
+        p.pos += n
+        p.line += 1u64
+        p.col = 1u64
+        return true
+    }
+    false
+}
+
+priv fn skip_inline_ws(mut p: Parser) {
+    while !at_end(p) {
+        let (cp, n) = decode_at(p.src, p.pos)
+        if is_inline_ws(cp) {
+            p.pos += n
+            p.col += 1u64
+        } else {
+            break
+        }
+    }
+}
+
+/// Skips a nested `/* ... */` comment; `p.pos` is at the opening slash.
+priv fn skip_block_comment(mut p: Parser) fails { Error } {
+    p.pos += 2u64
+    p.col += 2u64
+    let depth: u64 = 1u64
+    while depth > 0u64 {
+        if at_end(p) {
+            fail fail_at(p, .UnterminatedComment, "unterminated block comment")
+        }
+        let b: u8 = peek(p)
+        let b1: u8 = peek_at(p, 1u64)
+        if b == 0x2Fu8 && b1 == 0x2Au8 {
+            p.pos += 2u64
+            p.col += 2u64
+            depth += 1u64
+        } else if b == 0x2Au8 && b1 == 0x2Fu8 {
+            p.pos += 2u64
+            p.col += 2u64
+            depth -= 1u64
+        } else if b == 0x0Au8 || b == 0x0Du8 || b == 0x85u8 {
+            let _ = eat_newline(mut p)
+        } else {
+            let (cp, n) = decode_at(p.src, p.pos)
+            if cp == 0x85u32 || cp == 0x0Bu32 || cp == 0x0Cu32 || cp == 0x2028u32 || cp == 0x2029u32 {
+                p.pos += n
+                p.line += 1u64
+                p.col = 1u64
+            } else {
+                p.pos += n
+                p.col += 1u64
+            }
+        }
+    }
+}
+
+/// Skips a `// ...` comment up to (not including) the newline.
+priv fn skip_line_comment(mut p: Parser) {
+    p.pos += 2u64
+    p.col += 2u64
+    while !at_end(p) {
+        let b: u8 = peek(p)
+        if b == 0x0Au8 || b == 0x0Du8 { break }
+        if b >= 0x80u8 {
+            let (cp, n) = decode_at(p.src, p.pos)
+            if is_newline(cp) { break }
+            p.pos += n
+            p.col += 1u64
+        } else {
+            p.pos += 1u64
+            p.col += 1u64
+        }
+    }
+}
+
+/// Skips inline whitespace and block comments. Stops at a line comment, newline or EOF.
+priv fn skip_node_space(mut p: Parser) fails { Error } {
+    while !at_end(p) {
+        let b: u8 = peek(p)
+        let b1: u8 = peek_at(p, 1u64)
+        if b == 0x2Fu8 && b1 == 0x2Au8 {
+            skip_block_comment(mut p)?
+        } else if b == 0x2Fu8 && b1 == 0x2Fu8 {
+            return
+        } else {
+            let before: u64 = p.pos
+            skip_inline_ws(mut p)
+            if p.pos == before {
+                return
+            }
+        }
+    }
+}
+
+/// Skips any whitespace, comments, newlines and semicolons (document context).
+priv fn skip_document_space(mut p: Parser) fails { Error } {
+    loop {
+        let before: u64 = p.pos
+        skip_node_space(mut p)?
+        if at_end(p) { return }
+        let b: u8 = peek(p)
+        let b1: u8 = peek_at(p, 1u64)
+        if b == 0x2Fu8 && b1 == 0x2Fu8 {
+            skip_line_comment(mut p)
+        }
+        let _ = eat_newline(mut p)
+        if !at_end(p) && peek(p) == 0x3Bu8 {
+            // semicolons handled by caller; stop here
+            return
+        }
+        if p.pos == before {
+            return
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Values
+// ---------------------------------------------------------------------------
+
+priv fn looks_like_number_start(s: str) -> bool {
+    if s.is_empty() { return false }
+    let b: u8 = s.byte(0u64)
+    if b >= 0x30u8 && b <= 0x39u8 { return true }
+    if (b == 0x2Bu8 || b == 0x2Du8) && s.len() > 1u64 {
+        let b1: u8 = s.byte(1u64)
+        return b1 >= 0x30u8 && b1 <= 0x39u8
+    }
+    false
+}
+
+priv fn is_keyword_ident(s: str) -> bool {
+    s == "true" || s == "false" || s == "null" || s == "inf" || s == "-inf" || s == "nan"
+}
+
+priv fn check_ident(s: str, p: Parser) fails { Error } {
+    if s.is_empty() {
+        fail fail_at(p, .InvalidIdentifier, "empty identifier")
+    }
+    if is_keyword_ident(s) {
+        fail fail_at(p, .InvalidIdentifier, "keyword-like identifier must be quoted or prefixed with #")
+    }
+    if looks_like_number_start(s) {
+        fail fail_at(p, .InvalidIdentifier, "identifier looks like a number, quote it to use a string")
+    }
+}
+
+/// Scans a bare identifier (not validated for keyword/number shape).
+priv fn scan_bare(mut p: Parser) -> str {
+    let start: u64 = p.pos
+    while !at_end(p) {
+        let (cp, n) = decode_at(p.src, p.pos)
+        if !is_ident_char(cp) { break }
+        p.pos += n
+        p.col += 1u64
+    }
+    p.src[start..p.pos].clone()
+}
+
+/// Validates and returns a bare identifier.
+priv fn parse_bare_identifier(mut p: Parser) -> str fails { Error } {
+    let s: str = scan_bare(mut p)
+    check_ident(s, p)?
+    s
+}
+
+/// Parses an identifier or quoted/raw string used as node name or property key.
+priv fn parse_identifier(mut p: Parser) -> str fails { Error } {
+    if at_end(p) { fail fail_at(p, .UnexpectedEof, "expected identifier") }
+    let b: u8 = peek(p)
+    if b == 0x22u8 || b == 0x23u8 {
+        parse_string(mut p)?
+    } else {
+        parse_bare_identifier(mut p)?
+    }
+}
+
+/// Parses a quoted string, multiline string or raw string at the cursor.
+priv fn parse_string(mut p: Parser) -> str fails { Error } {
+    let b: u8 = peek(p)
+    if b == 0x23u8 {
+        return parse_raw_string(mut p)?
+    }
+    if b != 0x22u8 {
+        fail fail_at(p, .InvalidString, "expected a string")
+    }
+    if peek_at(p, 1u64) == 0x22u8 && peek_at(p, 2u64) == 0x22u8 {
+        return parse_multiline_string(mut p)?
+    }
+    parse_quoted_string(mut p)?
+}
+
+/// Parses a single-line `"..."` string with escapes.
+priv fn parse_quoted_string(mut p: Parser) -> str fails { Error } {
+    p.pos += 1u64
+    p.col += 1u64
+    let start: u64 = p.pos
+    let out: str = ""
+    while true {
+        if at_end(p) { fail fail_at(p, .UnexpectedEof, "unexpected end of input inside string") }
+        if peek(p) == 0x22u8 {
+            p.pos += 1u64
+            p.col += 1u64
+            return out
+        }
+        if peek(p) == 0x5Cu8 {
+            p.pos += 1u64
+            p.col += 1u64
+            parse_escape(mut p, mut out)?
+            continue
+        }
+        let (cp, n) = decode_at(p.src, p.pos)
+        if is_newline(cp) {
+            fail fail_at(p, .InvalidString, "single-line string cannot contain a newline, use triple quotes")
+        }
+        if is_invalid_char(cp) {
+            fail fail_at(p, .InvalidCharacter, "invalid character in string")
+        }
+        std.text.push_utf8(mut out, p.src[p.pos..p.pos + n]) ?? ()
+        p.pos += n
+        p.col += 1u64
+    }
+    out
+}
+
+/// Parses one escape sequence after the backslash (cursor sits on the escaped character).
+priv fn parse_escape(mut p: Parser, mut out: str) fails { Error } {
+    if at_end(p) { fail fail_at(p, .UnexpectedEof, "unexpected end of input in escape") }
+    let b: u8 = peek(p)
+    if b == 0x6Eu8 { p.pos += 1u64; p.col += 1u64; out.push("\n"); return }
+    if b == 0x72u8 { p.pos += 1u64; p.col += 1u64; out.push("\r"); return }
+    if b == 0x74u8 { p.pos += 1u64; p.col += 1u64; out.push("\t"); return }
+    if b == 0x5Cu8 { p.pos += 1u64; p.col += 1u64; out.push("\\"); return }
+    if b == 0x22u8 { p.pos += 1u64; p.col += 1u64; out.push("\""); return }
+    if b == 0x62u8 { p.pos += 1u64; p.col += 1u64; out.push("\u{8}"); return }
+    if b == 0x66u8 { p.pos += 1u64; p.col += 1u64; out.push("\u{C}"); return }
+    if b == 0x73u8 { p.pos += 1u64; p.col += 1u64; out.push(" "); return }
+    if b == 0x75u8 {
+        p.pos += 1u64
+        p.col += 1u64
+        if at_end(p) || peek(p) != 0x7Bu8 {
+            fail fail_at(p, .InvalidEscape, "unicode escapes need braces: \\u{...}")
+        }
+        p.pos += 1u64
+        p.col += 1u64
+        let cp: u32 = 0u32
+        let digits: u64 = 0u64
+        while !at_end(p) && peek(p) != 0x7Du8 {
+            let c: u8 = peek(p)
+            let d: u32 = 0u32
+            if c >= 0x30u8 && c <= 0x39u8 { d = (c - 0x30u8).to_u32() }
+            else if c >= 0x61u8 && c <= 0x66u8 { d = (c - 0x61u8).to_u32() + 10u32 }
+            else if c >= 0x41u8 && c <= 0x46u8 { d = (c - 0x41u8).to_u32() + 10u32 }
+            else { fail fail_at(p, .InvalidEscape, "invalid digit in unicode escape") }
+            if cp > 0x10FFFFu32 >> 4u32 { fail fail_at(p, .InvalidEscape, "unicode escape out of range") }
+            cp = (cp << 4u32) | d
+            digits += 1u64
+            p.pos += 1u64
+            p.col += 1u64
+        }
+        if at_end(p) { fail fail_at(p, .UnexpectedEof, "unterminated unicode escape") }
+        p.pos += 1u64
+        p.col += 1u64
+        if digits == 0u64 || digits > 6u64 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) || cp > 0x10FFFFu32 {
+            fail fail_at(p, .InvalidEscape, "invalid unicode scalar value")
+        }
+        push_cp(mut out, cp)
+        return
+    }
+    fail fail_at(p, .InvalidEscape, "unknown escape sequence")
+}
+
+/// Parses a raw string `#"..."#` (one or more hashes), single- or multiline.
+priv fn parse_raw_string(mut p: Parser) -> str fails { Error } {
+    let hashes: u64 = 0u64
+    while !at_end(p) && peek(p) == 0x23u8 {
+        hashes += 1u64
+        p.pos += 1u64
+        p.col += 1u64
+    }
+    if at_end(p) || peek(p) != 0x22u8 {
+        fail fail_at(p, .InvalidString, "expected a quote after # in raw string")
+    }
+    let multiline: bool = false
+    if peek_at(p, 1u64) == 0x22u8 && peek_at(p, 2u64) == 0x22u8 {
+        multiline = true
+        p.pos += 3u64
+        p.col += 3u64
+    } else {
+        p.pos += 1u64
+        p.col += 1u64
+    }
+    let start: u64 = p.pos
+    while true {
+        if at_end(p) { fail fail_at(p, .UnexpectedEof, "unexpected end of input inside raw string") }
+        if peek(p) == 0x22u8 {
+            let j: u64 = 1u64
+            if multiline {
+                if peek_at(p, 1u64) != 0x22u8 || peek_at(p, 2u64) != 0x22u8 {
+                    let (cp, n) = decode_at(p.src, p.pos)
+                    p.pos += n
+                    p.col += 1u64
+                    continue
+                }
+                j = 3u64
+            }
+            let k: u64 = 0u64
+            while k < hashes && peek_at(p, j + k) == 0x23u8 { k += 1u64 }
+            if k == hashes {
+                let raw: str = p.src[start..p.pos].clone()
+                p.pos += j + hashes
+                p.col += j + hashes
+                if multiline {
+                    return process_multiline_body(raw, p)?
+                }
+                return raw
+            }
+            let (cp, n) = decode_at(p.src, p.pos)
+            p.pos += n
+            p.col += 1u64
+        } else {
+            let _ = bump(mut p)
+        }
+    }
+    ""
+}
+
+/// Parses `"""..."""` with escapes and indentation trimming.
+priv fn parse_multiline_string(mut p: Parser) -> str fails { Error } {
+    p.pos += 3u64
+    p.col += 3u64
+    let start: u64 = p.pos
+    while true {
+        if at_end(p) { fail fail_at(p, .UnexpectedEof, "unexpected end of input inside multiline string") }
+        if peek(p) == 0x22u8 && peek_at(p, 1u64) == 0x22u8 && peek_at(p, 2u64) == 0x22u8 {
+            let raw: str = p.src[start..p.pos].clone()
+            p.pos += 3u64
+            p.col += 3u64
+            return process_multiline_body(raw, p)?
+        }
+        let b: u8 = peek(p)
+        if b == 0x5Cu8 {
+            p.pos += 1u64
+            p.col += 1u64
+            if !at_end(p) {
+                let b1: u8 = peek(p)
+                if b1 == 0x0Au8 || b1 == 0x0Du8 {
+                    let _ = eat_newline(mut p)
+                } else {
+                    let (cp, n) = decode_at(p.src, p.pos)
+                    p.pos += n
+                    if is_newline(cp) { p.line += 1u64; p.col = 1u64 } else { p.col += 1u64 }
+                }
+            }
+        } else {
+            let _ = bump(mut p)
+        }
+    }
+    ""
+}
+
+priv fn all_inline_ws(s: str) -> bool {
+    if s.is_empty() { return true }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let (cp, n) = decode_at(s, i)
+        if !is_inline_ws(cp) { return false }
+        i += n
+    }
+    true
+}
+
+/// Processes the raw content of a multiline string: dedent by the last line's whitespace,
+/// then process escapes. `raw` excludes the delimiters.
+priv fn process_multiline_body(raw: str, p: Parser) -> str fails { Error } {
+    if raw.is_empty() { fail fail_at(p, .InvalidString, "multiline string must start with a newline and end with an indented line") }
+    // Must start with a newline.
+    let (cp0, n0) = decode_at(raw, 0u64)
+    let _ = n0
+    if !is_newline(cp0) { fail fail_at(p, .InvalidString, "multiline string must start with a newline") }
+    // Split into lines on newline codepoints (CRLF counts once).
+    let lines: Vec<str> = Vec.new<str>()
+    let line_start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let (cp, n) = decode_at(raw, i)
+        if is_newline(cp) {
+            lines.push(raw[line_start..i].clone())
+            i += n
+            if cp == 0x0Du32 && i < raw.len() && raw.byte(i) == 0x0Au8 { i += 1u64 }
+            line_start = i
+        } else {
+            i += n
+        }
+    }
+    lines.push(raw[line_start..raw.len()].clone())
+    let last_idx: u64 = lines.len() - 1u64
+    let indent: str = lines.get(last_idx) ?? ""
+    if !all_inline_ws(indent) {
+        fail fail_at(p, .InvalidString, "final line of multiline string may only contain whitespace")
+    }
+    let first_line: str = lines.get(0u64) ?? ""
+    if first_line.len() > 0u64 && !all_inline_ws(first_line) {
+        fail fail_at(p, .InvalidString, "first line of multiline string must be empty")
+    }
+    let out: str = ""
+    let li: u64 = 1u64
+    let first: bool = true
+    let cont: bool = false
+    while li < last_idx {
+        let line: str = lines.get(li) ?? ""
+        if !all_inline_ws(line) && !line.starts_with(indent) {
+            fail fail_at(p, .InvalidString, "every non-blank line of a multiline string must start with the indentation of the last line")
+        }
+        if !first && !cont { out.push("\n") }
+        if all_inline_ws(line) {
+            first = false
+            cont = false
+            li += 1u64
+            continue
+        }
+        let body: str = line[indent.len()..line.len()].clone()
+        let body2: str = if cont { strip_leading_inline_ws(body) } else { body }
+        first = false
+        cont = process_multiline_line(body2, mut out)?
+        li += 1u64
+    }
+    out
+}
+
+priv fn strip_leading_inline_ws(s: str) -> str {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let (cp, n) = decode_at(s, i)
+        if !is_inline_ws(cp) { break }
+        i += n
+    }
+    s[i..s.len()].clone()
+}
+
+/// Processes escapes in one dedented multiline string line. Returns true when the line ends
+/// with an escaped newline (trailing backslash), continuing on the next line.
+priv fn process_multiline_line(body: str, mut out: str) -> bool fails { Error } {
+    let p: Parser = parser_new(body)
+    while !at_end(p) {
+        if peek(p) == 0x5Cu8 {
+            p.pos += 1u64
+            p.col += 1u64
+            if at_end(p) { return true }
+            let b: u8 = peek(p)
+            if b == 0x20u8 || b == 0x09u8 {
+                skip_inline_ws(mut p)
+                if at_end(p) { return true }
+                continue
+            }
+            parse_escape(mut p, mut out)?
+            continue
+        }
+        let (cp, n) = decode_at(body, p.pos)
+        std.text.push_utf8(mut out, body[p.pos..p.pos + n]) ?? ()
+        p.pos += n
+        p.col += 1u64
+    }
+    false
+}
+
+/// Parses an optional `(tag)` annotation. Returns `.None` when the cursor is not on `(`.
+priv fn parse_tag(mut p: Parser) -> Option<str> fails { Error } {
+    if at_end(p) || peek(p) != 0x28u8 { return .None }
+    p.pos += 1u64
+    p.col += 1u64
+    let tag: str = parse_identifier(mut p)?
+    if at_end(p) || peek(p) != 0x29u8 {
+        fail fail_at(p, .Syntax, "expected ) after type annotation")
+    }
+    p.pos += 1u64
+    p.col += 1u64
+    .Some(tag)
+}
+
+// ---------------------------------------------------------------------------
+// Numbers and keywords
+// ---------------------------------------------------------------------------
+
+priv fn digit_val(b: u8) -> i32 {
+    if b >= 0x30u8 && b <= 0x39u8 { return (b - 0x30u8).to_i32() }
+    if b >= 0x61u8 && b <= 0x66u8 { return (b - 0x61u8).to_i32() + 10 }
+    if b >= 0x41u8 && b <= 0x46u8 { return (b - 0x41u8).to_i32() + 10 }
+    -1
+}
+
+/// Parses an integer in the given radix with `_` separators into i64 with overflow checks.
+priv fn parse_radix_i64(s: str, radix: i32, p: Parser) -> i64 fails { Error } {
+    let neg: bool = s.len() > 0u64 && s.byte(0u64) == 0x2Du8
+    let i: u64 = if s.len() > 0u64 && (s.byte(0u64) == 0x2Du8 || s.byte(0u64) == 0x2Bu8) { 1u64 } else { 0u64 }
+    let val: i64 = 0
+    let digits: u64 = 0u64
+    if i < s.len() && s.byte(i) == 0x5Fu8 { fail fail_at(p, .InvalidNumber, "number cannot start with an underscore") }
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 0x5Fu8 { i += 1u64; continue }
+        let d: i32 = digit_val(b)
+        if d < 0 || d >= radix { fail fail_at(p, .InvalidNumber, "invalid digit in number") }
+        if val > (9223372036854775807i64 - d.to_i64()) / radix.to_i64() {
+            fail fail_at(p, .InvalidNumber, "integer literal out of range for i64")
+        }
+        val = val * radix.to_i64() + d.to_i64()
+        digits += 1u64
+        i += 1u64
+    }
+    if digits == 0u64 { fail fail_at(p, .InvalidNumber, "invalid number") }
+    if neg { return -val }
+    val
+}
+
+priv fn strip_underscores(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) != 0x5Fu8 {
+            let (cp, n) = decode_at(s, i)
+            std.text.push_utf8(mut out, s[i..i + n]) ?? ()
+            i += n
+        } else {
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Parses a KDL value at the cursor: string, number, keyword. Assumes no type annotation.
+priv fn parse_value_kind(mut p: Parser, start_pos: u64) -> ValueKind fails { Error } {
+    let b: u8 = peek(p)
+    if b == 0x22u8 || b == 0x23u8 && (peek_at(p, 1u64) == 0x22u8 || peek_at(p, 1u64) == 0x23u8) {
+        let s: str = parse_string(mut p)?
+        return .String(s)
+    }
+    if b == 0x23u8 {
+        // keyword: scan up to a delimiter (the leading # is part of the keyword)
+        let kstart: u64 = p.pos
+        let ki: u64 = p.pos
+        while ki < p.src.len() {
+            let (cp, n) = decode_at(p.src, ki)
+            if is_delimiter(cp) { break }
+            ki += n
+        }
+        let s: str = p.src[kstart..ki].clone()
+        p.pos = ki
+        p.col += s.len()
+        if s == "#null" { return .Null }
+        if s == "#true" { return .Bool(true) }
+        if s == "#false" { return .Bool(false) }
+        if s == "#inf" { return .Float(1.0 / 0.0) }
+        if s == "#-inf" { return .Float(-1.0 / 0.0) }
+        if s == "#nan" { return .Float(0.0 / 0.0) }
+        fail fail_at(p, .InvalidNumber, "unknown keyword, expected #true, #false, #null, #inf, #-inf or #nan")
+    }
+    // bare identifier as string value (KDL v2 keeps v1-style bare strings; keywords need #)
+    let first_cp: u32 = 0u32
+    let (fc, fn_) = decode_at(p.src, p.pos)
+    first_cp = fc
+    let _ = fn_
+    let sign_then_digit: bool = (first_cp == 0x2Bu32 || first_cp == 0x2Du32) && p.pos + 1u64 < p.src.len()
+        && p.src.byte(p.pos + 1u64) >= 0x30u8 && p.src.byte(p.pos + 1u64) <= 0x39u8
+    let starts_digit: bool = first_cp >= 0x30u32 && first_cp <= 0x39u32
+    if !starts_digit && !sign_then_digit && is_ident_char(first_cp) {
+        let sval: str = scan_bare(mut p)
+        check_ident(sval, p)?
+        return .String(sval)
+    }
+    // number: scan until delimiter
+    let start: u64 = p.pos
+    let i: u64 = p.pos
+    while i < p.src.len() {
+        let (cp, n) = decode_at(p.src, i)
+        if is_delimiter(cp) { break }
+        i += n
+    }
+    let tok: str = p.src[start..i].clone()
+    if tok.is_empty() { fail fail_at(p, .Syntax, "expected a value") }
+    p.pos = i
+    p.col += tok.len()
+    parse_number_token(tok, p)?
+}
+
+priv fn parse_number_token(tok: str, p: Parser) -> ValueKind fails { Error } {
+    let s: str = tok.clone()
+    let neg: bool = false
+    if s.len() > 0u64 && (s.byte(0u64) == 0x2Du8 || s.byte(0u64) == 0x2Bu8) {
+        neg = s.byte(0u64) == 0x2Du8
+        s = s[1u64..s.len()].clone()
+    }
+    if s.len() == 0u64 { fail fail_at(p, .InvalidNumber, "invalid number") }
+    if s.len() > 1u64 && s.byte(0u64) == 0x30u8 {
+        let b1: u8 = s.byte(1u64)
+        if b1 == 0x78u8 || b1 == 0x58u8 || b1 == 0x6Fu8 || b1 == 0x4Fu8 || b1 == 0x62u8 || b1 == 0x42u8 {
+            let radix: i32 = if b1 == 0x78u8 || b1 == 0x58u8 { 16 } else if b1 == 0x6Fu8 || b1 == 0x4Fu8 { 8 } else { 2 }
+            let full: str = ""
+            if neg { full.push("-") }
+            full.push(s[2u64..s.len()].clone())
+            let v: i64 = parse_radix_i64(full, radix, p)?
+            return .Int(v)
+        }
+    }
+    // decimal / float: validate shape. Underscores are allowed after the first digit.
+    let i: u64 = 0u64
+    if !(s.byte(0u64) >= 0x30u8 && s.byte(0u64) <= 0x39u8) { fail fail_at(p, .InvalidNumber, "invalid number") }
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if (b >= 0x30u8 && b <= 0x39u8) || b == 0x5Fu8 { i += 1u64 } else { break }
+    }
+    let is_float: bool = false
+    if i < s.len() && s.byte(i) == 0x2Eu8 {
+        is_float = true
+        i += 1u64
+        if i >= s.len() || !(s.byte(i) >= 0x30u8 && s.byte(i) <= 0x39u8) {
+            fail fail_at(p, .InvalidNumber, "invalid fraction in number")
+        }
+        while i < s.len() {
+            let b: u8 = s.byte(i)
+            if (b >= 0x30u8 && b <= 0x39u8) || b == 0x5Fu8 { i += 1u64 } else { break }
+        }
+    }
+    if i < s.len() && (s.byte(i) == 0x65u8 || s.byte(i) == 0x45u8) {
+        is_float = true
+        i += 1u64
+        if i < s.len() && (s.byte(i) == 0x2Bu8 || s.byte(i) == 0x2Du8) { i += 1u64 }
+        if i >= s.len() || !(s.byte(i) >= 0x30u8 && s.byte(i) <= 0x39u8) {
+            fail fail_at(p, .InvalidNumber, "invalid exponent in number")
+        }
+        while i < s.len() {
+            let b: u8 = s.byte(i)
+            if (b >= 0x30u8 && b <= 0x39u8) || b == 0x5Fu8 { i += 1u64 } else { break }
+        }
+    }
+    if i != s.len() { fail fail_at(p, .InvalidNumber, "invalid number") }
+    let clean: str = strip_underscores(s)
+    let full: str = ""
+    if neg { full.push("-") }
+    full.push(clean)
+    if is_float {
+        let f: f64 = std.num.parse_f64(full) ?? 0.0
+        return .Float(f)
+    }
+    let v: i64 = std.text.parse_i64(full) ?? 0
+    .Int(v)
+}
+
+// ---------------------------------------------------------------------------
+// Nodes and documents
+// ---------------------------------------------------------------------------
+
+/// Returns true when the cursor starts a slashdash `/-`.
+priv fn at_slashdash(p: Parser) -> bool {
+    peek(p) == 0x2Fu8 && peek_at(p, 1u64) == 0x2Du8
+}
+
+/// Consumes `/-`.
+priv fn eat_slashdash(mut p: Parser) {
+    p.pos += 2u64
+    p.col += 2u64
+}
+
+priv fn skip_node_terminators(mut p: Parser) -> bool {
+    // returns true when an explicit terminator (newline or ';') was consumed
+    let any: bool = false
+    loop {
+        let before: u64 = p.pos
+        if eat_newline(mut p) { any = true }
+        if !at_end(p) && peek(p) == 0x3Bu8 {
+            p.pos += 1u64
+            p.col += 1u64
+            any = true
+        }
+        if p.pos == before { break }
+    }
+    any
+}
+
+/// Parses the entries and children of a node whose name has been consumed.
+priv fn parse_node_tail(mut p: Parser, tag: Option<str>, name: str, depth: u64) -> Node fails { Error } {
+    let args: Vec<Value> = Vec.new<Value>()
+    let props: Vec<Entry> = Vec.new<Entry>()
+    let children: Option<Vec<Node>> = .None
+    while true {
+        skip_node_space(mut p)?
+        if at_end(p) { break }
+        let b: u8 = peek(p)
+        let b1: u8 = peek_at(p, 1u64)
+        if is_newline_cp_b(b) { break }
+        if b == 0x3Bu8 { break }
+        if b == 0x7Du8 { break }
+        if b == 0x2Fu8 && b1 == 0x2Fu8 { break }
+        if b == 0x7Bu8 {
+            // children block
+            let kids: Vec<Node> = parse_children(mut p, depth + 1u64)?
+            children = .Some(kids)
+            skip_node_space(mut p)?
+            break
+        }
+        let sd: bool = false
+        if at_slashdash(p) {
+            sd = true
+            eat_slashdash(mut p)
+            skip_node_space(mut p)?
+            if !at_end(p) && peek(p) == 0x7Bu8 {
+                // slashdash a children block
+                let _ = parse_children(mut p, depth + 1u64)?
+                skip_node_space(mut p)?
+                break
+            }
+        }
+        // Property? A key is an identifier or string followed by optional space and '='.
+        let kb: u8 = peek(p)
+        let is_prop: bool = false
+        let key: str = ""
+        let hash_string: bool = kb == 0x23u8 && (peek_at(p, 1u64) == 0x22u8 || peek_at(p, 1u64) == 0x23u8)
+        if kb == 0x22u8 || hash_string || is_ident_start_byte(kb) {
+            let save_pos: u64 = p.pos
+            let save_line: u64 = p.line
+            let save_col: u64 = p.col
+            let candidate: str = ""
+            let have_candidate: bool = false
+            if kb == 0x22u8 || hash_string {
+                candidate = parse_string(mut p)?
+                have_candidate = true
+            } else {
+                let s2: str = scan_bare(mut p)
+                if s2.len() > 0u64 {
+                    candidate = s2
+                    have_candidate = true
+                }
+            }
+            let is_eq: bool = false
+            if have_candidate {
+                skip_node_space(mut p)?
+                if !at_end(p) && peek(p) == 0x3Du8 { is_eq = true }
+            }
+            if have_candidate && is_eq {
+                if kb != 0x22u8 && !hash_string { check_ident(candidate, p)? }
+                is_prop = true
+                key = candidate
+            } else {
+                p.pos = save_pos
+                p.line = save_line
+                p.col = save_col
+            }
+        }
+        if is_prop {
+            p.pos += 1u64
+            p.col += 1u64
+            skip_node_space(mut p)?
+            let vtag: Option<str> = parse_tag(mut p)?
+            if at_end(p) { fail fail_at(p, .UnexpectedEof, "expected a value after =") }
+            let vk: ValueKind = parse_value_kind(mut p, p.pos)?
+            if !sd {
+                props.push(Entry { name: key, tag: .None, value: Value { tag: vtag, kind: vk } })
+            }
+        } else {
+            let vtag: Option<str> = parse_tag(mut p)?
+            if at_end(p) { fail fail_at(p, .UnexpectedEof, "expected a value") }
+            let vk: ValueKind = parse_value_kind(mut p, p.pos)?
+            if !sd {
+                args.push(Value { tag: vtag, kind: vk })
+            }
+        }
+    }
+    Node { tag: tag.clone(), name: name.clone(), args, props, children }
+}
+
+priv fn is_newline_cp_b(b: u8) -> bool {
+    b == 0x0Au8 || b == 0x0Du8 || b == 0x0Bu8 || b == 0x0Cu8 || b == 0x85u8
+}
+
+priv fn is_ident_start_byte(b: u8) -> bool {
+    !is_newline_cp_b(b) && b != 0x20u8 && b != 0x09u8 && b != 0x3Du8 && b != 0x2Fu8
+        && b != 0x28u8 && b != 0x29u8 && b != 0x7Bu8 && b != 0x7Du8 && b != 0x3Bu8
+        && b != 0x5Bu8 && b != 0x5Du8 && b != 0x22u8 && b != 0x23u8
+}
+
+/// Parses a `{ ... }` children block; cursor sits on `{`.
+priv fn parse_children(mut p: Parser, depth: u64) -> Vec<Node> fails { Error } {
+    if depth > 128u64 { fail fail_at(p, .DepthLimit, "children nested too deeply") }
+    p.pos += 1u64
+    p.col += 1u64
+    let nodes: Vec<Node> = Vec.new<Node>()
+    skip_document_space(mut p)?
+    while true {
+        while !at_end(p) && peek(p) == 0x3Bu8 {
+            p.pos += 1u64
+            p.col += 1u64
+            skip_document_space(mut p)?
+        }
+        if at_end(p) { fail fail_at(p, .UnexpectedEof, "unexpected end of input inside children block, expected }") }
+        if peek(p) == 0x7Du8 {
+            p.pos += 1u64
+            p.col += 1u64
+            return nodes
+        }
+        let n: Node = parse_node(mut p, depth)?
+        nodes.push(n)
+        skip_document_space(mut p)?
+    }
+    nodes
+}
+
+/// Parses one node (with optional leading slashdash handling done by the caller).
+priv fn parse_node(mut p: Parser, depth: u64) -> Node fails { Error } {
+    if depth > 128u64 { fail fail_at(p, .DepthLimit, "nodes nested too deeply") }
+    let tag: Option<str> = parse_tag(mut p)?
+    let name: str = parse_identifier(mut p)?
+    parse_node_tail(mut p, tag, name, depth)?
+}
+
+/// Parses a full KDL v2 document.
+pub fn parse(text: str) -> Document fails { Error } {
+    let p: Parser = parser_new(text)
+    // Optional BOM at the very start.
+    if text.len() >= 3u64 && text.byte(0u64) == 0xEFu8 && text.byte(1u64) == 0xBBu8 && text.byte(2u64) == 0xBFu8 {
+        p.pos = 3u64
+    }
+    let nodes: Vec<Node> = Vec.new<Node>()
+    skip_document_space(mut p)?
+    while true {
+        while !at_end(p) && peek(p) == 0x3Bu8 {
+            p.pos += 1u64
+            p.col += 1u64
+            skip_document_space(mut p)?
+        }
+        if at_end(p) { break }
+        if peek(p) == 0x7Du8 { fail fail_at(p, .Syntax, "unexpected }") }
+        let sd: bool = false
+        if at_slashdash(p) {
+            sd = true
+            eat_slashdash(mut p)
+            skip_node_space(mut p)?
+            if at_end(p) { fail fail_at(p, .UnexpectedEof, "unexpected end of input after /-") }
+        }
+        if peek(p) == 0x7Bu8 {
+            // slashdash children without a node is invalid at top level
+            fail fail_at(p, .Syntax, "unexpected children block")
+        }
+        let n: Node = parse_node(mut p, 0u64)?
+        if !sd { nodes.push(n) }
+        skip_node_space(mut p)?
+        if at_end(p) { break }
+        let b: u8 = peek(p)
+        if is_newline_cp_b(b) {
+            let _ = skip_node_terminators(mut p)
+        } else if b == 0x3Bu8 {
+            p.pos += 1u64
+            p.col += 1u64
+        } else if b == 0x2Fu8 && peek_at(p, 1u64) == 0x2Fu8 {
+            skip_line_comment(mut p)
+            let _ = skip_node_terminators(mut p)
+        } else {
+            fail fail_at(p, .Syntax, "expected newline, ; or end of input after node")
+        }
+        skip_document_space(mut p)?
+    }
+    Document { nodes }
+}
+
+// ---------------------------------------------------------------------------
+// Serializer
+// ---------------------------------------------------------------------------
+
+/// True when `s` can be written as a bare KDL identifier.
+pub fn is_bare_ident(s: str) -> bool {
+    if s.is_empty() { return false }
+    if is_keyword_ident(s) || looks_like_number_start(s) { return false }
+    let i: u64 = 0u64
+    while i < s.len() {
+        let (cp, n) = decode_at(s, i)
+        if !is_ident_char(cp) || is_inline_ws(cp) || is_newline(cp) { return false }
+        i += n
+    }
+    true
+}
+
+priv fn push_hex(mut out: str, v: u32, digits: u64) {
+    let hexd: str = "0123456789abcdef"
+    let i: u64 = digits
+    while i > 0u64 {
+        i -= 1u64
+        let shift: u32 = (i * 4u64).to_u32()
+        let d: u64 = ((v >> shift) & 15u32).to_u64()
+        out.push(hexd[d..d + 1u64].clone())
+    }
+}
+
+priv fn write_string(mut out: str, s: str) {
+    out.push("\"")
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == 0x22u8 { out.push("\\\""); i += 1u64; continue }
+        if b == 0x5Cu8 { out.push("\\\\"); i += 1u64; continue }
+        if b == 0x0Au8 { out.push("\\n"); i += 1u64; continue }
+        if b == 0x0Du8 { out.push("\\r"); i += 1u64; continue }
+        if b == 0x09u8 { out.push("\\t"); i += 1u64; continue }
+        if b == 0x08u8 { out.push("\\b"); i += 1u64; continue }
+        if b == 0x0Cu8 { out.push("\\f"); i += 1u64; continue }
+        if b < 0x20u8 || b == 0x7Fu8 {
+            out.push("\\u{")
+            push_hex(mut out, b.to_u32(), 2u64)
+            out.push("}")
+            i += 1u64
+            continue
+        }
+        let (cp, n) = decode_at(s, i)
+        if cp == 0x200Eu32 || cp == 0x200Fu32 || (cp >= 0x202Au32 && cp <= 0x202Eu32)
+            || (cp >= 0x2066u32 && cp <= 0x2069u32) || cp == 0xFEFFu32 {
+            out.push("\\u{")
+            push_hex(mut out, cp, 4u64)
+            out.push("}")
+            i += n
+            continue
+        }
+        std.text.push_utf8(mut out, s[i..i + n]) ?? ()
+        i += n
+    }
+    out.push("\"")
+}
+
+priv fn write_ident(mut out: str, s: str) {
+    if is_bare_ident(s) {
+        out.push(s)
+    } else {
+        write_string(mut out, s)
+    }
+}
+
+priv fn write_tag(mut out: str, tag: Option<str>) {
+    if tag is .Some(t) {
+        out.push("(")
+        write_ident(mut out, t)
+        out.push(")")
+    }
+}
+
+/// Writes a value in KDL syntax, including its type annotation.
+pub fn write_value(v: Value) -> str {
+    let out: str = ""
+    write_tag(mut out, v.tag.clone())
+    match v.kind {
+        ValueKind.Null => out.push("#null"),
+        ValueKind.Bool(b) => if b { out.push("#true") } else { out.push("#false") },
+        ValueKind.Int(n) => std.text.push_i64(mut out, n),
+        ValueKind.Float(f) => {
+            if f != f { out.push("#nan") }
+            else if f == 1.0 / 0.0 { out.push("#inf") }
+            else if f == -1.0 / 0.0 { out.push("#-inf") }
+            else {
+                let before: u64 = out.len()
+                std.text.push_f64_shortest(mut out, f)
+                let text: str = out[before..out.len()].clone()
+                if !text.contains(".") && !text.contains("e") && !text.contains("E") {
+                    out.push(".0")
+                }
+            }
+        }
+        ValueKind.String(s) => write_string(mut out, s),
+    }
+    out
+}
+
+priv fn write_indent(mut out: str, level: u64) {
+    let i: u64 = 0u64
+    while i < level {
+        out.push("    ")
+        i += 1u64
+    }
+}
+
+priv fn write_node(mut out: str, n: Node, level: u64) {
+    write_indent(mut out, level)
+    write_tag(mut out, n.tag.clone())
+    write_ident(mut out, n.name.clone())
+    for a in n.args {
+        out.push(" ")
+        out.push(write_value(a))
+    }
+    for p in n.props {
+        out.push(" ")
+        write_tag(mut out, p.tag.clone())
+        write_ident(mut out, p.name.clone())
+        out.push("=")
+        out.push(write_value(p.value))
+    }
+    if n.children is .Some(kids) {
+        out.push(" {\n")
+        for k in kids {
+            write_node(mut out, k, level + 1u64)
+            out.push("\n")
+        }
+        write_indent(mut out, level)
+        out.push("}")
+    }
+}
+
+/// Serializes a document to canonical KDL v2 text.
+pub fn to_kdl(doc: Document) -> str {
+    let out: str = ""
+    let first: bool = true
+    for n in doc.nodes {
+        if !first { out.push("\n") }
+        first = false
+        write_node(mut out, n, 0u64)
+    }
+    if !first { out.push("\n") }
+    out
+}
+
+/// Canonical single-line dump for differential testing against `@bgotink/kdl`.
+pub fn dump(doc: Document) -> str {
+    let out: str = ""
+    for n in doc.nodes {
+        dump_node(mut out, n)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn dump_value(mut out: str, v: Value) {
+    out.push(write_value(v))
+}
+
+priv fn dump_node(mut out: str, n: Node) {
+    out.push("node")
+    match n.tag {
+        .Some(t) => { out.push("(tag="); write_string(mut out, t); out.push(")") }
+        .None => {}
+    }
+    out.push("[name=")
+    write_string(mut out, n.name.clone())
+    out.push(" args=[")
+    let first: bool = true
+    for a in n.args {
+        if !first { out.push(",") }
+        first = false
+        dump_value(mut out, a)
+    }
+    out.push("] props=[")
+    first = true
+    for p in n.props {
+        if !first { out.push(",") }
+        first = false
+        out.push("(")
+        match p.tag {
+            .Some(t) => { out.push("tag="); write_string(mut out, t); out.push(" ") }
+            .None => {}
+        }
+        write_string(mut out, p.name.clone())
+        out.push("=>")
+        dump_value(mut out, p.value)
+        out.push(")")
+    }
+    out.push("] children=")
+    if n.children is .Some(kids) {
+        out.push("[")
+        for k in kids {
+            out.push(" ")
+            dump_node(mut out, k)
+        }
+        out.push(" ]")
+    } else {
+        out.push("none")
+    }
+    out.push("]")
+}

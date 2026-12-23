@@ -1,0 +1,76 @@
+namespace kdl.tests
+
+priv fn parsed(text: str) -> kdl.Document {
+    let .Ok(doc) = try kdl.parse(text) else {
+        let .Err(e) = try kdl.parse(text) else {
+            return kdl.Document { nodes: Vec.new<kdl.Node>() }
+        }
+        let _ = e
+        assert false
+        return kdl.Document { nodes: Vec.new<kdl.Node>() }
+    }
+    doc
+}
+
+priv fn parse_err_kind(text: str) -> kdl.ErrorKind {
+    let .Err(e) = try kdl.parse(text) else {
+        assert false
+        return .Syntax
+    }
+    e.kind
+}
+
+test "basic document, args, props, children" {
+    let doc = parsed("title \"Hello, world\" name=\"Foo\" {\n  chapter 1 \"Intro\"\n}\n")
+    assert doc.nodes.len() == 1u64
+    let n = doc.nodes.get(0u64) ?? kdl.Node { name: "", tag: .None, args: Vec.new<kdl.Value>(), props: Vec.new<kdl.Entry>(), children: .None }
+    assert n.name == "title"
+    assert n.args.len() == 1u64
+    assert n.props.len() == 1u64
+    assert n.props.len() == 1u64
+    let only = n.children is .Some
+    assert only
+    assert kdl.to_kdl(doc) == "title \"Hello, world\" name=\"Foo\" {\n    chapter 1 \"Intro\"\n}\n"
+}
+
+test "numbers and keywords" {
+    let doc = parsed("v 1 -2 +3 0xff 0o17 0b101 1_000 1.5 -2.5e3 1e-2 #true #false #null #inf #-inf\n")
+    let n = doc.nodes.get(0u64) ?? kdl.Node { name: "", tag: .None, args: Vec.new<kdl.Value>(), props: Vec.new<kdl.Entry>(), children: .None }
+    assert n.args.len() == 15u64
+    assert kdl.write_value(n.args.get(0u64) ?? kdl.Value { tag: .None, kind: .Null }) == "1"
+    assert kdl.write_value(n.args.get(3u64) ?? kdl.Value { tag: .None, kind: .Null }) == "255"
+    assert kdl.write_value(n.args.get(4u64) ?? kdl.Value { tag: .None, kind: .Null }) == "15"
+    assert kdl.write_value(n.args.get(5u64) ?? kdl.Value { tag: .None, kind: .Null }) == "5"
+    assert kdl.write_value(n.args.get(6u64) ?? kdl.Value { tag: .None, kind: .Null }) == "1000"
+    assert kdl.write_value(n.args.get(10u64) ?? kdl.Value { tag: .None, kind: .Null }) == "#true"
+    assert kdl.write_value(n.args.get(12u64) ?? kdl.Value { tag: .None, kind: .Null }) == "#null"
+    assert kdl.write_value(n.args.get(13u64) ?? kdl.Value { tag: .None, kind: .Null }) == "#inf"
+}
+
+test "comments, slashdash and semicolons" {
+    let doc = parsed("// header\nnode 1; other 2 // tail\n/- skipped 3\nkept /- 9 0 arg=\"x\" {\n  // inside\n}\n")
+    assert kdl.dump(doc) == "node[name=\"node\" args=[1] props=[] children=none]\nnode[name=\"other\" args=[2] props=[] children=none]\nnode[name=\"kept\" args=[0] props=[(\"arg\"=>\"x\")] children=[ ]]\n"
+}
+
+test "strings and escapes" {
+    let doc = parsed("s \"a\\tb\\n\\\"q\\\" \\\\ \\u{1F600}\" \"raw\" #\"c:\\temp\"# \"raw2\" ##\"a\"#b\"## \"ml\" \"\"\"\n  hello\n    world\n  \"\"\"\n")
+    let n = doc.nodes.get(0u64) ?? kdl.Node { name: "", tag: .None, args: Vec.new<kdl.Value>(), props: Vec.new<kdl.Entry>(), children: .None }
+    assert kdl.write_value(n.args.get(0u64) ?? kdl.Value { tag: .None, kind: .Null }) == "\"a\\tb\\n\\\"q\\\" \\\\ \u{1F600}\""
+    assert kdl.write_value(n.args.get(2u64) ?? kdl.Value { tag: .None, kind: .Null }) == "\"c:\\\\temp\""
+    assert kdl.write_value(n.args.get(4u64) ?? kdl.Value { tag: .None, kind: .Null }) == "\"a\\\"#b\""
+    assert kdl.write_value(n.args.get(6u64) ?? kdl.Value { tag: .None, kind: .Null }) == "\"hello\\n  world\""
+}
+
+test "type annotations" {
+    let doc = parsed("(machine)node (v)1 key=(b)\"x\"\n")
+    assert kdl.to_kdl(doc) == "(machine)node (v)1 key=(b)\"x\"\n"
+}
+
+test "errors" {
+    assert parse_err_kind("node \"unterminated\n") == .InvalidString
+    assert parse_err_kind("node 1.2.3\n") == .InvalidNumber
+    assert parse_err_kind("node #tru\n") == .InvalidNumber
+    assert parse_err_kind("/* open\n") == .UnterminatedComment
+    assert parse_err_kind("node \"a\\q\"\n") == .InvalidEscape
+    assert parse_err_kind("true\n") == .InvalidIdentifier
+}
