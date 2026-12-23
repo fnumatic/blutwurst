@@ -125,3 +125,19 @@ KDL_ORACLE=/path/to/node_modules/@bgotink/kdl/index.js node tools/differential/g
 
 MIT. See [LICENSE](LICENSE) for this project and
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) for the upstream `@bgotink/kdl` license.
+
+## Name
+
+*Blutwurst* is the German name for blood sausage, a traditional cooked sausage made with blood. The project keeps the Blood language name and borrows the German speciality as its title. Similar sausages go by different names elsewhere:
+
+| Region | Name |
+|---|---|
+| Germany | Blutwurst, Rotwurst, Schwarzwurst |
+| Austria, Bavaria | Blunzn / Blunzen |
+| Switzerland | Rotwurst |
+| United Kingdom, Ireland | black pudding |
+| France | boudin noir |
+| Spain, Latin America | morcilla |
+| Portugal | morcela |
+| Netherlands | bloedworst |
+| Poland | kaszanka |
