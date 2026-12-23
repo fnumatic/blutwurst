@@ -360,8 +360,7 @@ test "differential: invalid documents are rejected" {
         "(t)key=1\n",
     ]
     for i in 0u64..13u64 {
-        let .Err(_) = try kdl.parse(bad[i]) else {
-            assert false
-        }
+        let result = try kdl.parse(bad[i])
+        assert result.is_err()
     }
 }

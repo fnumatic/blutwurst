@@ -1,5 +1,6 @@
 /// `kdl`: KDL v2 document parser and serializer ported from `@bgotink/kdl` 0.4.1.
 Package {
     name: "kdl"
+    version: "0.1.0"
     caps: []
 }

@@ -97,5 +97,5 @@ for (let i = 0; i < valid.length; i++) {
 out += `test "differential: invalid documents are rejected" {\n`
 out += `    let bad: [str; ${invalid.length}] = [\n`
 for (const [s] of invalid) out += `        ${lit(s)},\n`
-out += `    ]\n    for i in 0u64..${invalid.length}u64 {\n        let .Err(_) = try kdl.parse(bad[i]) else {\n            assert false\n        }\n    }\n}\n`
+out += `    ]\n    for i in 0u64..${invalid.length}u64 {\n        let result = try kdl.parse(bad[i])\n        assert result.is_err()\n    }\n}\n`
 writeFileSync(resolve(repoRoot, 'diff_tests.blood'), out)

@@ -253,31 +253,13 @@ priv fn bump(mut p: Parser) -> u32 {
 /// Consumes a newline sequence (CRLF counts once). Returns true when one was consumed.
 priv fn eat_newline(mut p: Parser) -> bool {
     if at_end(p) { return false }
-    let b: u8 = p.src.byte(p.pos)
-    if b == 0x0Au8 {
-        p.pos += 1u64
-        p.line += 1u64
-        p.col = 1u64
-        return true
-    }
-    if b == 0x0Du8 {
-        p.pos += 1u64
-        if !at_end(p) && p.src.byte(p.pos) == 0x0Au8 { p.pos += 1u64 }
-        p.line += 1u64
-        p.col = 1u64
-        return true
-    }
-    if b < 0x80u8 {
-        return false
-    }
     let (cp, n) = decode_at(p.src, p.pos)
-    if cp == 0x85u32 || cp == 0x0Bu32 || cp == 0x0Cu32 || cp == 0x2028u32 || cp == 0x2029u32 {
-        p.pos += n
-        p.line += 1u64
-        p.col = 1u64
-        return true
-    }
-    false
+    if !is_newline(cp) { return false }
+    p.pos += n
+    if cp == 0x0Du32 && peek(p) == 0x0Au8 { p.pos += 1u64 }
+    p.line += 1u64
+    p.col = 1u64
+    true
 }
 
 priv fn skip_inline_ws(mut p: Parser) {
@@ -332,17 +314,10 @@ priv fn skip_line_comment(mut p: Parser) {
     p.pos += 2u64
     p.col += 2u64
     while !at_end(p) {
-        let b: u8 = peek(p)
-        if b == 0x0Au8 || b == 0x0Du8 { break }
-        if b >= 0x80u8 {
-            let (cp, n) = decode_at(p.src, p.pos)
-            if is_newline(cp) { break }
-            p.pos += n
-            p.col += 1u64
-        } else {
-            p.pos += 1u64
-            p.col += 1u64
-        }
+        let (cp, n) = decode_at(p.src, p.pos)
+        if is_newline(cp) { break }
+        p.pos += n
+        p.col += 1u64
     }
 }
 
@@ -365,7 +340,7 @@ priv fn skip_node_space(mut p: Parser) fails { Error } {
     }
 }
 
-/// Skips any whitespace, comments, newlines and semicolons (document context).
+/// Skips whitespace, comments and newlines between nodes.
 priv fn skip_document_space(mut p: Parser) fails { Error } {
     loop {
         let before: u64 = p.pos
@@ -377,10 +352,6 @@ priv fn skip_document_space(mut p: Parser) fails { Error } {
             skip_line_comment(mut p)
         }
         let _ = eat_newline(mut p)
-        if !at_end(p) && peek(p) == 0x3Bu8 {
-            // semicolons handled by caller; stop here
-            return
-        }
         if p.pos == before {
             return
         }
@@ -467,7 +438,6 @@ priv fn parse_string(mut p: Parser) -> str fails { Error } {
 priv fn parse_quoted_string(mut p: Parser) -> str fails { Error } {
     p.pos += 1u64
     p.col += 1u64
-    let start: u64 = p.pos
     let out: str = ""
     while true {
         if at_end(p) { fail fail_at(p, .UnexpectedEof, "unexpected end of input inside string") }
@@ -763,9 +733,10 @@ priv fn digit_val(b: u8) -> i32 {
 }
 
 /// Parses an integer in the given radix with `_` separators into i64 with overflow checks.
-priv fn parse_radix_i64(s: str, radix: i32, p: Parser) -> i64 fails { Error } {
-    let neg: bool = s.len() > 0u64 && s.byte(0u64) == 0x2Du8
-    let i: u64 = if s.len() > 0u64 && (s.byte(0u64) == 0x2Du8 || s.byte(0u64) == 0x2Bu8) { 1u64 } else { 0u64 }
+priv fn parse_radix_i64(s: str, radix: i32, neg: bool, p: Parser) -> i64 fails { Error } {
+    // Accumulate negatively so the minimum signed integer fits.
+    let limit: i64 = if neg { -9223372036854775807i64 - 1i64 } else { -9223372036854775807i64 }
+    let i: u64 = 2u64
     let val: i64 = 0
     let digits: u64 = 0u64
     if i < s.len() && s.byte(i) == 0x5Fu8 { fail fail_at(p, .InvalidNumber, "number cannot start with an underscore") }
@@ -774,16 +745,16 @@ priv fn parse_radix_i64(s: str, radix: i32, p: Parser) -> i64 fails { Error } {
         if b == 0x5Fu8 { i += 1u64; continue }
         let d: i32 = digit_val(b)
         if d < 0 || d >= radix { fail fail_at(p, .InvalidNumber, "invalid digit in number") }
-        if val > (9223372036854775807i64 - d.to_i64()) / radix.to_i64() {
+        if val < (limit + d.to_i64()) / radix.to_i64() {
             fail fail_at(p, .InvalidNumber, "integer literal out of range for i64")
         }
-        val = val * radix.to_i64() + d.to_i64()
+        val = val * radix.to_i64() - d.to_i64()
         digits += 1u64
         i += 1u64
     }
     if digits == 0u64 { fail fail_at(p, .InvalidNumber, "invalid number") }
-    if neg { return -val }
-    val
+    if neg { return val }
+    -val
 }
 
 priv fn strip_underscores(s: str) -> str {
@@ -868,10 +839,7 @@ priv fn parse_number_token(tok: str, p: Parser) -> ValueKind fails { Error } {
         let b1: u8 = s.byte(1u64)
         if b1 == 0x78u8 || b1 == 0x58u8 || b1 == 0x6Fu8 || b1 == 0x4Fu8 || b1 == 0x62u8 || b1 == 0x42u8 {
             let radix: i32 = if b1 == 0x78u8 || b1 == 0x58u8 { 16 } else if b1 == 0x6Fu8 || b1 == 0x4Fu8 { 8 } else { 2 }
-            let full: str = ""
-            if neg { full.push("-") }
-            full.push(s[2u64..s.len()].clone())
-            let v: i64 = parse_radix_i64(full, radix, p)?
+            let v: i64 = parse_radix_i64(s, radix, neg, p)?
             return .Int(v)
         }
     }
@@ -915,7 +883,10 @@ priv fn parse_number_token(tok: str, p: Parser) -> ValueKind fails { Error } {
         let f: f64 = std.num.parse_f64(full) ?? 0.0
         return .Float(f)
     }
-    let v: i64 = std.text.parse_i64(full) ?? 0
+    let parsed: Option<i64> = try std.num.parse_i64(full)
+    let .Some(v) = parsed else {
+        fail fail_at(p, .InvalidNumber, "integer literal out of range for i64")
+    }
     .Int(v)
 }
 
@@ -934,33 +905,19 @@ priv fn eat_slashdash(mut p: Parser) {
     p.col += 2u64
 }
 
-priv fn skip_node_terminators(mut p: Parser) -> bool {
-    // returns true when an explicit terminator (newline or ';') was consumed
-    let any: bool = false
-    loop {
-        let before: u64 = p.pos
-        if eat_newline(mut p) { any = true }
-        if !at_end(p) && peek(p) == 0x3Bu8 {
-            p.pos += 1u64
-            p.col += 1u64
-            any = true
-        }
-        if p.pos == before { break }
-    }
-    any
-}
-
 /// Parses the entries and children of a node whose name has been consumed.
 priv fn parse_node_tail(mut p: Parser, tag: Option<str>, name: str, depth: u64) -> Node fails { Error } {
     let args: Vec<Value> = Vec.new<Value>()
     let props: Vec<Entry> = Vec.new<Entry>()
     let children: Option<Vec<Node>> = .None
     while true {
+        let before = p.pos
         skip_node_space(mut p)?
         if at_end(p) { break }
         let b: u8 = peek(p)
         let b1: u8 = peek_at(p, 1u64)
-        if is_newline_cp_b(b) { break }
+        let (cp, _) = decode_at(p.src, p.pos)
+        if is_newline(cp) { break }
         if b == 0x3Bu8 { break }
         if b == 0x7Du8 { break }
         if b == 0x2Fu8 && b1 == 0x2Fu8 { break }
@@ -975,13 +932,15 @@ priv fn parse_node_tail(mut p: Parser, tag: Option<str>, name: str, depth: u64) 
         if at_slashdash(p) {
             sd = true
             eat_slashdash(mut p)
-            skip_node_space(mut p)?
+            skip_document_space(mut p)?
             if !at_end(p) && peek(p) == 0x7Bu8 {
                 // slashdash a children block
                 let _ = parse_children(mut p, depth + 1u64)?
                 skip_node_space(mut p)?
                 break
             }
+        } else if before == p.pos {
+            fail fail_at(p, .Syntax, "expected space before entry")
         }
         // Property? A key is an identifier or string followed by optional space and '='.
         let kb: u8 = peek(p)
@@ -1041,12 +1000,8 @@ priv fn parse_node_tail(mut p: Parser, tag: Option<str>, name: str, depth: u64) 
     Node { tag: tag.clone(), name: name.clone(), args, props, children }
 }
 
-priv fn is_newline_cp_b(b: u8) -> bool {
-    b == 0x0Au8 || b == 0x0Du8 || b == 0x0Bu8 || b == 0x0Cu8 || b == 0x85u8
-}
-
 priv fn is_ident_start_byte(b: u8) -> bool {
-    !is_newline_cp_b(b) && b != 0x20u8 && b != 0x09u8 && b != 0x3Du8 && b != 0x2Fu8
+    !is_newline(b.to_u32()) && b != 0x20u8 && b != 0x09u8 && b != 0x3Du8 && b != 0x2Fu8
         && b != 0x28u8 && b != 0x29u8 && b != 0x7Bu8 && b != 0x7Du8 && b != 0x3Bu8
         && b != 0x5Bu8 && b != 0x5Du8 && b != 0x22u8 && b != 0x23u8
 }
@@ -1056,24 +1011,9 @@ priv fn parse_children(mut p: Parser, depth: u64) -> Vec<Node> fails { Error } {
     if depth > 128u64 { fail fail_at(p, .DepthLimit, "children nested too deeply") }
     p.pos += 1u64
     p.col += 1u64
-    let nodes: Vec<Node> = Vec.new<Node>()
-    skip_document_space(mut p)?
-    while true {
-        while !at_end(p) && peek(p) == 0x3Bu8 {
-            p.pos += 1u64
-            p.col += 1u64
-            skip_document_space(mut p)?
-        }
-        if at_end(p) { fail fail_at(p, .UnexpectedEof, "unexpected end of input inside children block, expected }") }
-        if peek(p) == 0x7Du8 {
-            p.pos += 1u64
-            p.col += 1u64
-            return nodes
-        }
-        let n: Node = parse_node(mut p, depth)?
-        nodes.push(n)
-        skip_document_space(mut p)?
-    }
+    let nodes = parse_nodes(mut p, depth)?
+    if at_end(p) { fail fail_at(p, .UnexpectedEof, "expected } after children") }
+    let _ = bump(mut p)
     nodes
 }
 
@@ -1092,46 +1032,40 @@ pub fn parse(text: str) -> Document fails { Error } {
     if text.len() >= 3u64 && text.byte(0u64) == 0xEFu8 && text.byte(1u64) == 0xBBu8 && text.byte(2u64) == 0xBFu8 {
         p.pos = 3u64
     }
+    let nodes = parse_nodes(mut p, 0u64)?
+    Document { nodes }
+}
+
+priv fn parse_nodes(mut p: Parser, depth: u64) -> Vec<Node> fails { Error } {
     let nodes: Vec<Node> = Vec.new<Node>()
-    skip_document_space(mut p)?
     while true {
-        while !at_end(p) && peek(p) == 0x3Bu8 {
-            p.pos += 1u64
-            p.col += 1u64
-            skip_document_space(mut p)?
-        }
+        skip_document_space(mut p)?
         if at_end(p) { break }
+        if depth > 0u64 && peek(p) == 0x7Du8 { break }
         if peek(p) == 0x7Du8 { fail fail_at(p, .Syntax, "unexpected }") }
+        if peek(p) == 0x3Bu8 { fail fail_at(p, .Syntax, "unexpected ;") }
         let sd: bool = false
         if at_slashdash(p) {
             sd = true
             eat_slashdash(mut p)
-            skip_node_space(mut p)?
+            skip_document_space(mut p)?
             if at_end(p) { fail fail_at(p, .UnexpectedEof, "unexpected end of input after /-") }
         }
         if peek(p) == 0x7Bu8 {
             // slashdash children without a node is invalid at top level
             fail fail_at(p, .Syntax, "unexpected children block")
         }
-        let n: Node = parse_node(mut p, 0u64)?
+        let n: Node = parse_node(mut p, depth)?
         if !sd { nodes.push(n) }
-        skip_node_space(mut p)?
         if at_end(p) { break }
         let b: u8 = peek(p)
-        if is_newline_cp_b(b) {
-            let _ = skip_node_terminators(mut p)
-        } else if b == 0x3Bu8 {
-            p.pos += 1u64
-            p.col += 1u64
-        } else if b == 0x2Fu8 && peek_at(p, 1u64) == 0x2Fu8 {
-            skip_line_comment(mut p)
-            let _ = skip_node_terminators(mut p)
-        } else {
-            fail fail_at(p, .Syntax, "expected newline, ; or end of input after node")
-        }
-        skip_document_space(mut p)?
+        if depth > 0u64 && b == 0x7Du8 { break }
+        if b == 0x3Bu8 { let _ = bump(mut p); continue }
+        if b == 0x2Fu8 && peek_at(p, 1u64) == 0x2Fu8 { continue }
+        if eat_newline(mut p) { continue }
+        fail fail_at(p, .Syntax, "expected newline, ; or end of input after node")
     }
-    Document { nodes }
+    nodes
 }
 
 // ---------------------------------------------------------------------------
@@ -1182,8 +1116,7 @@ priv fn write_string(mut out: str, s: str) {
             continue
         }
         let (cp, n) = decode_at(s, i)
-        if cp == 0x200Eu32 || cp == 0x200Fu32 || (cp >= 0x202Au32 && cp <= 0x202Eu32)
-            || (cp >= 0x2066u32 && cp <= 0x2069u32) || cp == 0xFEFFu32 {
+        if is_newline(cp) || is_invalid_char(cp) {
             out.push("\\u{")
             push_hex(mut out, cp, 4u64)
             out.push("}")
@@ -1215,7 +1148,7 @@ priv fn write_tag(mut out: str, tag: Option<str>) {
 /// Writes a value in KDL syntax, including its type annotation.
 pub fn write_value(v: Value) -> str {
     let out: str = ""
-    write_tag(mut out, v.tag.clone())
+    write_tag(mut out, v.tag)
     match v.kind {
         ValueKind.Null => out.push("#null"),
         ValueKind.Bool(b) => if b { out.push("#true") } else { out.push("#false") },
@@ -1248,16 +1181,16 @@ priv fn write_indent(mut out: str, level: u64) {
 
 priv fn write_node(mut out: str, n: Node, level: u64) {
     write_indent(mut out, level)
-    write_tag(mut out, n.tag.clone())
-    write_ident(mut out, n.name.clone())
+    write_tag(mut out, n.tag)
+    write_ident(mut out, n.name)
     for a in n.args {
         out.push(" ")
         out.push(write_value(a))
     }
     for p in n.props {
         out.push(" ")
-        write_tag(mut out, p.tag.clone())
-        write_ident(mut out, p.name.clone())
+        write_tag(mut out, p.tag)
+        write_ident(mut out, p.name)
         out.push("=")
         out.push(write_value(p.value))
     }
@@ -1306,7 +1239,7 @@ priv fn dump_node(mut out: str, n: Node) {
         .None => {}
     }
     out.push("[name=")
-    write_string(mut out, n.name.clone())
+    write_string(mut out, n.name)
     out.push(" args=[")
     let first: bool = true
     for a in n.args {
@@ -1324,7 +1257,7 @@ priv fn dump_node(mut out: str, n: Node) {
             .Some(t) => { out.push("tag="); write_string(mut out, t); out.push(" ") }
             .None => {}
         }
-        write_string(mut out, p.name.clone())
+        write_string(mut out, p.name)
         out.push("=>")
         dump_value(mut out, p.value)
         out.push(")")

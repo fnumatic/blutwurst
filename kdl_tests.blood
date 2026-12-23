@@ -27,7 +27,7 @@ test "basic document, args, props, children" {
     assert n.name == "title"
     assert n.args.len() == 1u64
     assert n.props.len() == 1u64
-    assert n.props.len() == 1u64
+    assert kdl.write_value(n.props[0u64].value) == "\"Foo\""
     let only = n.children is .Some
     assert only
     assert kdl.to_kdl(doc) == "title \"Hello, world\" name=\"Foo\" {\n    chapter 1 \"Intro\"\n}\n"
@@ -73,4 +73,63 @@ test "errors" {
     assert parse_err_kind("/* open\n") == .UnterminatedComment
     assert parse_err_kind("node \"a\\q\"\n") == .InvalidEscape
     assert parse_err_kind("true\n") == .InvalidIdentifier
+}
+
+test "decimal limits and overflow" {
+    let text = "n -9223372036854775808 9223372036854775807\n"
+    assert kdl.to_kdl(parsed(text)) == text
+    assert parse_err_kind("n 9223372036854775808") == .InvalidNumber
+    assert parse_err_kind("n -9223372036854775809") == .InvalidNumber
+}
+
+test "signed radix limits" {
+    assert kdl.to_kdl(parsed("n -0x8000000000000000 0x7fffffffffffffff")) == "n -9223372036854775808 9223372036854775807\n"
+    assert parse_err_kind("n -0x8000000000000001") == .InvalidNumber
+    assert parse_err_kind("n 0x8000000000000000") == .InvalidNumber
+    assert parse_err_kind("n 0x_1") == .InvalidNumber
+    assert parse_err_kind("n 0x-1") == .InvalidNumber
+}
+
+test "unicode line separators in strings survive serialization" {
+    let text = "n \"\\u{0085}\\u{2028}\\u{2029}\"\n"
+    let written = kdl.to_kdl(parsed(text))
+    assert written == text
+    assert kdl.to_kdl(parsed(written)) == text
+}
+
+test "node boundaries use full newline characters" {
+    assert kdl.to_kdl(parsed("a\u{85}b 1\u{2028}c {}\u{2029}d")) == "a\nb 1\nc {\n}\nd\n"
+    assert kdl.to_kdl(parsed("a // comment\u{b}b\u{c}c")) == "a\nb\nc\n"
+}
+
+test "slashdash inside children" {
+    assert kdl.to_kdl(parsed("root {\n/- hidden\nchild\n}")) == "root {\n    child\n}\n"
+    assert kdl.to_kdl(parsed("root { /-\n hidden {}; child }")) == "root {\n    child\n}\n"
+}
+
+test "adjacent entries require a separator" {
+    let text = "root {\n    n 1 \"x\"\n}\n"
+    assert kdl.to_kdl(parsed(text)) == text
+    let .Err(e) = try kdl.parse("root {\n    n 1\"x\"\n}\n") else { assert false; return }
+    assert e.line == 2u64
+    assert e.kind == .Syntax
+    assert kdl.to_kdl(parsed("n 1/*gap*/2/- 3")) == "n 1 2\n"
+}
+
+test "sibling nodes require terminators" {
+    assert parse_err_kind("root { a {} b }") == .Syntax
+    assert parsed("root { a {}; b }").nodes.len() == 1u64
+}
+
+test "semicolons cannot create empty nodes" {
+    assert parse_err_kind("a;;b") == .Syntax
+    assert parse_err_kind("a { ;b }") == .Syntax
+    assert parsed("a;b;").nodes.len() == 2u64
+}
+
+test "child depth limit" {
+    let s: str = "leaf"
+    for _ in 0u64..128u64 { s = "n { $s }" }
+    assert parsed(s).nodes.len() == 1u64
+    assert parse_err_kind("n { $s }") == .DepthLimit
 }

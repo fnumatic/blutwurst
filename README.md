@@ -17,7 +17,7 @@ Pure Blood: no capabilities, no FFI, no dependencies.
 
 ## Using it in another project
 
-Add the package as a Git dependency (after publishing this repository with a tag):
+Add `kdl` to the dependencies in your `package.blood`:
 
 ```blood
 deps: [Dep { name: "kdl", source: .Git { url: "https://github.com/fnumatic/blutwurst", tag: "v0.1.0" } }]
